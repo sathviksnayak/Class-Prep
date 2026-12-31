@@ -6,6 +6,7 @@ import { Header } from "@/components/Header";
 import { prisma } from "@/lib/prisma";
 import { calculateTemplateTotals, type SectionDraft } from "@/lib/test-templates";
 import { TemplateActions } from "./TemplateActions";
+import { PaperDeleteActions } from "./PaperDeleteActions";
 
 export const dynamic = "force-dynamic";
 
@@ -43,7 +44,7 @@ export default async function PapersPage() {
             <div className="mb-5"><h2 className="text-lg font-semibold text-[#1f2d27]">Generated papers</h2><p className="mt-1 text-sm text-[#5a6a62]">Generated drafts and their saved resource allocation.</p></div>
             {generatedPapers.length ? <ul className="divide-y divide-[#edf1ee]">{generatedPapers.map((record) => {
               const paper = record.paper as { title?: string; totalMarks?: number };
-              return <li key={record.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"><div><p className="font-medium">{paper.title || "Generated test paper"}</p><p className="mt-1 text-xs text-[#718078]">{record.status}{typeof paper.totalMarks === "number" ? ` · ${paper.totalMarks} marks` : ""} · {record.updatedAt.toLocaleString()}</p></div><Link href={`/generate?paper=${encodeURIComponent(record.id)}`} className="rounded-lg border border-[#d8e0d9] px-3 py-2 text-sm font-medium text-[#2f6f4b] hover:bg-[#f3f7f4]">{record.status === "failed" ? "Review failure" : "Open paper"}</Link></li>;
+              return <li key={record.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"><div><p className="font-medium">{paper.title || "Generated test paper"}</p><p className="mt-1 text-xs text-[#718078]">{record.status}{typeof paper.totalMarks === "number" ? ` · ${paper.totalMarks} marks` : ""} · {record.updatedAt.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })}</p></div><div className="flex flex-col items-end"><Link href={`/generate?paper=${encodeURIComponent(record.id)}`} className="rounded-lg border border-[#d8e0d9] px-3 py-2 text-sm font-medium text-[#2f6f4b] hover:bg-[#f3f7f4]">{record.status === "failed" ? "Review failure" : "Open paper"}</Link><PaperDeleteActions paperId={record.id} paperTitle={paper.title || "Generated test paper"} /></div></li>;
             })}</ul> : <p className="text-sm text-[#718078]">No generated papers yet.</p>}
           </div>
         </div>

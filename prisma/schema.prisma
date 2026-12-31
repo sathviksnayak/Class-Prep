@@ -20,6 +20,7 @@ model User {
   documents     Document[]
   testTemplates TestTemplate[]
   generatedPapers GeneratedPaper[]
+  lessonPlans LessonPlan[]
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
 
@@ -141,4 +142,28 @@ model GeneratedPaper {
 
   @@index([userId, updatedAt])
   @@index([templateId])
+}
+
+model LessonPlan {
+  id                  String   @id @default(uuid())
+  userId              String
+  title               String
+  topic               String
+  className           String
+  periodMinutes       Int
+  selectedDocumentIds Json
+  sourceChunkIds      Json
+  objectives          Json
+  timedSections       Json
+  teachingPoints      Json
+  examples            Json
+  questionsToAsk      Json
+  homework            Json
+  sourceCoverage      Json
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, updatedAt])
 }

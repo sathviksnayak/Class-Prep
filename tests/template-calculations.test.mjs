@@ -6,10 +6,37 @@ import mammoth from "mammoth";
 import { BUILTIN_TEMPLATES, calculateTemplateTotals } from "../src/lib/test-templates.ts";
 import { hasUsableExtractedText, normalizeTestPaperText, parseTestPaperText } from "../src/lib/test-paper-extraction.ts";
 import { enrichWithStructuredModel } from "../src/lib/test-paper-llm.ts";
-import { allocateQuestionSlots, buildChunks, calculateAttemptedMarks, cleanMark, formatMark, retrieveRelevantChunks, validateGeneratedGroup, validateTemplateForGeneration } from "../src/lib/test-paper-generation.ts";
+import { allocateQuestionSlots, buildChunks, calculateAttemptedMarks, cleanMark, formatMark, groupInstruction, retrieveRelevantChunks, studentQuestionText, validateGeneratedGroup, validateTemplateForGeneration } from "../src/lib/test-paper-generation.ts";
 import { generateGroupQuestions } from "../src/lib/question-generation.ts";
 import { createGeneratedPaperDocx } from "../src/lib/test-paper-docx.ts";
+import { createGeneratedPaperPdf } from "../src/lib/test-paper-pdf.ts";
+import { generatedPaperDeleteWhere } from "../src/lib/paper-ownership.ts";
+import { selectLessonPlanChunks } from "../src/lib/lesson-plan.ts";
 import { deflateRawSync } from "node:zlib";
+
+test("Short and Long Answers reject options", () => {
+  const group = { groupId: "q", sectionId: "s", type: "short-answer", label: "Short Answer", offered: 1, attempt: 1, marksEach: 2 };
+  const question = { id: "x", slotId: "slot", groupId: "q", sectionId: "s", type: "short-answer", marksEach: 2, resourceId: "r", sourceChunkId: "c", text: "What is X?", answer: "X", options: ["X", "Y", "Z", "W"], correctIndex: 0 };
+  const errors = validateGeneratedGroup([question], 1, group, "r", [{ id: "c", resourceId: "r", resourceName: "R", heading: null, text: "X" }], []);
+  assert.match(errors.join(" "), /Short\/Long Answer but contains options/);
+});
+
+test("answer duplicates across groups are rejected", () => {
+  const group = { groupId: "q", sectionId: "s", type: "short-answer", label: "Short Answer", offered: 1, attempt: 1, marksEach: 2 };
+  const question = { id: "x", slotId: "slot", groupId: "q", sectionId: "s", type: "short-answer", marksEach: 2, resourceId: "r", sourceChunkId: "c", text: "What else?", answer: "The same fact!" };
+  const errors = validateGeneratedGroup([question], 1, group, "r", [{ id: "c", resourceId: "r", resourceName: "R", heading: null, text: "The same fact" }], ["Earlier question"], ["The-same fact"]);
+  assert.match(errors.join(" "), /repeats an answer already used/);
+});
+
+test("group wording uses Answer all and singular mark", () => {
+  assert.equal(groupInstruction(5, 5, 1), "Answer all questions. Each question carries 1 mark.");
+  assert.equal(groupInstruction(5, 3, 2), "Answer any 3 of the following 5 questions. Each question carries 2 marks.");
+});
+
+test("student-facing question text removes internal source-support wording", () => {
+  assert.equal(studentQuestionText("Explain X (supported by the source material)."), "Explain X.");
+  assert.equal(studentQuestionText("Explain X based by the source material."), "Explain X.");
+});
 
 test("advertised built-in marks and section totals match their structures", () => {
   for (const [advertised, expectedQuestions, expectedMarks] of [["25", 14, 25], ["40", 23, 40], ["50", 29, 50]]) {
@@ -135,10 +162,37 @@ test("DOCX paper and answer key exports are readable and retain decimal marks", 
   assert.match(docx.fileName, /with-answer-key/);
   const output = await mammoth.extractRawText({ buffer: docx.buffer });
   assert.match(output.value, /Science Test/);
-  assert.match(output.value, /0\.5 marks/);
-  assert.match(output.value, /Total marks: 7\.5/);
+  assert.match(output.value, /8 x 0\.5 = 4 marks/);
   assert.match(output.value, /Answer Key/);
   assert.match(output.value, /Chlorophyll/);
+});
+
+test("PDF paper and answer key exports are A4, paginated, and readable", async () => {
+  const pdf = await createGeneratedPaperPdf({
+    title: "Science Test", totalMarks: 7.5,
+    header: { schoolName: "ABC School", examTitle: "Science Test", subject: "Science", className: "X", date: "Today", duration: "1 hour", generalInstructions: "Read carefully." },
+    sections: [{ id: "s", name: "Section A", groups: [{ id: "g", type: "mcq", label: "MCQ", offered: 10, attempt: 8, marksEach: 0.5, questions: [{ id: "q", slotId: "slot", groupId: "g", sectionId: "s", type: "mcq", marksEach: 0.5, resourceId: "r", sourceChunkId: "r:chunk:0", text: "Which is a green plant pigment?", answer: "Chlorophyll", options: ["Chlorophyll", "Hemoglobin", "Keratin", "Melanin"], correctIndex: 0 }] }] }],
+  }, true);
+  assert.match(pdf.fileName, /with-answer-key/);
+  assert.equal(pdf.buffer.subarray(0, 4).toString(), "%PDF");
+  assert.ok(pdf.buffer.length > 1000);
+});
+
+test("paper deletion remains scoped to both paper id and owner", () => {
+  assert.deepEqual(generatedPaperDeleteWhere("paper-1", "user-1"), { id: "paper-1", userId: "user-1" });
+});
+
+test("lesson-plan chunk selection ranks, splits, and stays within the request budget", () => {
+  const long = "Blockchain distributed ledger ".repeat(3000);
+  const selected = selectLessonPlanChunks([
+    { id: "other", resourceId: "r", resourceName: "Chapter", heading: null, text: "Unrelated history ".repeat(500) },
+    { id: "topic", resourceId: "r", resourceName: "Chapter", heading: null, text: long },
+  ], "Blockchain", "IV sem", 20);
+  assert.ok(selected.chunks.length > 0);
+  assert.ok(selected.chunks.every((chunk) => chunk.text.length <= 12000));
+  assert.ok(selected.chunks.some((chunk) => chunk.id.startsWith("topic")));
+  assert.ok(selected.usedTokens <= 6000);
+  assert.equal(selected.partial, true);
 });
 
 test("an uncertain attempt count keeps marks unknown", () => {

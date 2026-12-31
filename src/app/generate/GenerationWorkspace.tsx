@@ -1,15 +1,37 @@
 "use client";
 
 import { useEffect, useState, useTransition } from "react";
-import { allocateQuestionSlots, calculateAttemptedMarks, formatMark, type GeneratedQuestion, type PaperSection } from "@/lib/test-paper-generation";
+import { allocateQuestionSlots, calculateAttemptedMarks, formatMark, groupInstruction, studentQuestionText, type GeneratedQuestion, type PaperHeader, type PaperSection } from "@/lib/test-paper-generation";
 import { calculateTemplateTotals, type SectionDraft } from "@/lib/test-templates";
-import { exportGeneratedPaperDocx, generatePaper, regeneratePaperQuestion, updateGeneratedPaper } from "./generation-actions";
+import { exportGeneratedPaperDocx, exportGeneratedPaperPdf, generatePaper, regeneratePaperQuestion, updateGeneratedPaper } from "./generation-actions";
 
 type Template = { id: string; name: string; testTitle?: string | null; sections: SectionDraft[]; maximumMarks: number | null };
 type Resource = { id: string; name: string; folderName: string | null };
-export type Generated = { id: string; title: string; sections: PaperSection[]; questions: GeneratedQuestion[]; totalMarks: number; resourceRows: { resourceId: string; resourceName: string; targetMarks: number; achievedMarks: number; difference: number; maximumMarks: number }[]; warnings: string[]; validation: { groupId: string; resourceId: string; retries: number; passed: boolean; errors: string[] }[]; status?: string; generationError?: string };
+export type Generated = { id: string; title: string; header?: PaperHeader; sections: PaperSection[]; questions: GeneratedQuestion[]; totalMarks: number; resourceRows: { resourceId: string; resourceName: string; targetMarks: number; achievedMarks: number; difference: number; maximumMarks: number }[]; warnings: string[]; validation: { groupId: string; resourceId: string; retries: number; passed: boolean; errors: string[] }[]; status?: string; generationError?: string };
 type RecentPaper = { id: string; title: string; status: string; updatedAt: string };
 type GenerationProgress = { status?: string; phase: string; completedBatches: number; totalBatches: number; groups: { groupId: string; resourceId: string; passed: boolean; errors: string[] }[]; error?: string };
+
+function cleanGeneratedPaper(paper: Generated): Generated {
+  return {
+    ...paper,
+    questions: paper.questions.map((question) => ({ ...question, text: studentQuestionText(question.text) })),
+    sections: paper.sections.map((section) => ({
+      ...section,
+      groups: section.groups.map((group) => ({
+        ...group,
+        questions: group.questions.map((question) => ({ ...question, text: studentQuestionText(question.text) })),
+      })),
+    })),
+  };
+}
+
+function editSnapshot(paper: Generated | null) {
+  if (!paper) return "";
+  return JSON.stringify({
+    header: paper.header ?? null,
+    questions: paper.questions.map(({ id, text, answer, options, correctIndex }) => ({ id, text, answer, options, correctIndex })),
+  });
+}
 
 export function GenerationWorkspace({ templates, resources, initialGenerated, recentPapers = [] }: { templates: Template[]; resources: Resource[]; initialGenerated?: Generated | null; recentPapers?: RecentPaper[] }) {
   const [templateId, setTemplateId] = useState("");
@@ -17,13 +39,28 @@ export function GenerationWorkspace({ templates, resources, initialGenerated, re
   const [matrix, setMatrix] = useState<Record<string, Record<string, boolean>>>({});
   const [targets, setTargets] = useState<Record<string, number>>({});
   const [targetsTouched, setTargetsTouched] = useState(false);
-  const [generated, setGenerated] = useState<Generated | null>(initialGenerated ?? null);
+  const [generated, setGenerated] = useState<Generated | null>(() => initialGenerated ? cleanGeneratedPaper(initialGenerated) : null);
+  const [savedSnapshot, setSavedSnapshot] = useState(() => editSnapshot(initialGenerated ? cleanGeneratedPaper(initialGenerated) : null));
+  const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [recent, setRecent] = useState(recentPapers);
   const [generationId, setGenerationId] = useState("");
   const [progress, setProgress] = useState<GenerationProgress | null>(null);
   const [error, setError] = useState("");
-  const [answerKeyVisible, setAnswerKeyVisible] = useState(false);
+  const emptyHeader: PaperHeader = { schoolName: "", examTitle: "", subject: "", className: "", date: "", duration: "", generalInstructions: "" };
   const [pending, startTransition] = useTransition();
+  const dirty = editSnapshot(generated) !== savedSnapshot;
+  useEffect(() => {
+    if (!dirty) return;
+    const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warnBeforeLeaving);
+    return () => window.removeEventListener("beforeunload", warnBeforeLeaving);
+  }, [dirty]);
+  useEffect(() => {
+    if (dirty && saveStatus === "saved") setSaveStatus("idle");
+  }, [dirty, saveStatus]);
   useEffect(() => {
     if (!pending || !generationId) return;
     let active = true;
@@ -79,7 +116,7 @@ export function GenerationWorkspace({ templates, resources, initialGenerated, re
     });
   }
   function runGeneration() {
-    setError(""); setGenerated(null); setAnswerKeyVisible(false);
+    setError(""); setGenerated(null);
     if (!template) { setError("Choose a saved template."); return; }
     if (!feasibility.allocation) { setError(feasibility.error); return; }
     const requestId = crypto.randomUUID();
@@ -87,10 +124,12 @@ export function GenerationWorkspace({ templates, resources, initialGenerated, re
     setProgress({ phase: "preparing", completedBatches: 0, totalBatches: 0, groups: [] });
     startTransition(async () => {
       try {
-        const result = await generatePaper(template.id, resourceIds, matrix, targets, requestId);
-        setGenerated(result as Generated);
+        const result = cleanGeneratedPaper(await generatePaper(template.id, resourceIds, matrix, targets, requestId) as Generated);
+        setGenerated(result);
+        setSavedSnapshot(editSnapshot(result));
+        setSaveStatus("idle");
         setProgress((current) => ({ phase: "complete", completedBatches: current?.totalBatches ?? result.validation.length, totalBatches: current?.totalBatches ?? result.validation.length, groups: result.validation, status: result.warnings.length ? "review" : "ready" }));
-        setRecent((current) => [{ id: result.id, title: result.title, status: result.status, updatedAt: new Date().toISOString() }, ...current.filter((item) => item.id !== result.id)].slice(0, 10));
+        setRecent((current) => [{ id: result.id, title: result.title, status: result.status ?? "review", updatedAt: new Date().toISOString() }, ...current.filter((item) => item.id !== result.id)].slice(0, 10));
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : "The paper could not be generated.");
         setProgress((current) => current ? { ...current, status: "failed", phase: "failed", error: reason instanceof Error ? reason.message : "Generation failed." } : current);
@@ -108,19 +147,33 @@ export function GenerationWorkspace({ templates, resources, initialGenerated, re
   function updateQuestion(questionId: string, key: "text" | "answer", value: string) {
     setGenerated((current) => current ? ({ ...current, questions: current.questions.map((item) => item.id === questionId ? { ...item, [key]: value } : item), sections: current.sections.map((section) => ({ ...section, groups: section.groups.map((group) => ({ ...group, questions: group.questions.map((item) => item.id === questionId ? { ...item, [key]: value } : item) })) })) }) : current);
   }
+  function updateHeader(key: keyof PaperHeader, value: string) {
+    setGenerated((current) => current ? { ...current, header: { ...(current.header ?? emptyHeader), [key]: value } } : current);
+  }
   function updateOption(questionId: string, index: number, value: string) {
     setGenerated((current) => current ? ({ ...current, questions: current.questions.map((item) => item.id === questionId ? { ...item, options: item.options?.map((option, optionIndex) => optionIndex === index ? value : option) } : item), sections: current.sections.map((section) => ({ ...section, groups: section.groups.map((group) => ({ ...group, questions: group.questions.map((item) => item.id === questionId ? { ...item, options: item.options?.map((option, optionIndex) => optionIndex === index ? value : option) } : item) })) })) }) : current);
   }
   function updateCorrectOption(questionId: string, correctIndex: number) {
     setGenerated((current) => current ? ({ ...current, questions: current.questions.map((item) => item.id === questionId ? { ...item, correctIndex } : item), sections: current.sections.map((section) => ({ ...section, groups: section.groups.map((group) => ({ ...group, questions: group.questions.map((item) => item.id === questionId ? { ...item, correctIndex } : item) })) })) }) : current);
   }
+  async function persistEdits() {
+    if (!generated) return false;
+    setError("");
+    setSaveStatus("saving");
+    try {
+      await updateGeneratedPaper(generated.id, generated.questions.map(({ id, text, answer, options, correctIndex }) => ({ id, text, answer, options, correctIndex })), generated.header);
+      setSavedSnapshot(editSnapshot(generated));
+      setSaveStatus("saved");
+      return true;
+    } catch (reason) {
+      setSaveStatus("error");
+      setError(reason instanceof Error ? reason.message : "Edits could not be saved.");
+      return false;
+    }
+  }
   function saveEdits() {
     if (!generated) return;
-    setError("");
-    startTransition(async () => {
-      try { await updateGeneratedPaper(generated.id, generated.questions.map(({ id, text, answer, options, correctIndex }) => ({ id, text, answer, options, correctIndex }))); }
-      catch (reason) { setError(reason instanceof Error ? reason.message : "Edits could not be saved."); }
-    });
+    startTransition(async () => { await persistEdits(); });
   }
   function regenerate(questionId: string) {
     if (!generated) return;
@@ -128,7 +181,8 @@ export function GenerationWorkspace({ templates, resources, initialGenerated, re
     startTransition(async () => {
       try {
         const replacement = await regeneratePaperQuestion(generated.id, questionId);
-        setGenerated((current) => current ? ({ ...current, questions: current.questions.map((item) => item.id === questionId ? replacement : item), sections: current.sections.map((section) => ({ ...section, groups: section.groups.map((group) => ({ ...group, questions: group.questions.map((item) => item.id === questionId ? replacement : item) })) })) }) : current);
+        const cleanReplacement = { ...replacement, text: studentQuestionText(replacement.text) };
+        setGenerated((current) => current ? ({ ...current, questions: current.questions.map((item) => item.id === questionId ? cleanReplacement : item), sections: current.sections.map((section) => ({ ...section, groups: section.groups.map((group) => ({ ...group, questions: group.questions.map((item) => item.id === questionId ? cleanReplacement : item) })) })) }) : current);
       } catch (reason) { setError(reason instanceof Error ? reason.message : "This question could not be regenerated."); }
     });
   }
@@ -137,6 +191,7 @@ export function GenerationWorkspace({ templates, resources, initialGenerated, re
     setError("");
     startTransition(async () => {
       try {
+        if (dirty && !(await persistEdits())) return;
         const file = await exportGeneratedPaperDocx(generated.id, withAnswers);
         const binary = atob(file.base64); const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
         const url = URL.createObjectURL(new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" }));
@@ -144,10 +199,27 @@ export function GenerationWorkspace({ templates, resources, initialGenerated, re
       } catch (reason) { setError(reason instanceof Error ? reason.message : "The DOCX export failed."); }
     });
   }
-  function printPaper(withAnswers: boolean) { setAnswerKeyVisible(withAnswers); window.setTimeout(() => window.print(), 50); }
+  function downloadPdf(withAnswers: boolean) {
+    if (!generated) return;
+    setError("");
+    startTransition(async () => {
+      try {
+        if (dirty && !(await persistEdits())) return;
+        const file = await exportGeneratedPaperPdf(generated.id, withAnswers);
+        const binary = atob(file.base64); const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+        const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+        const anchor = document.createElement("a"); anchor.href = url; anchor.download = file.fileName; anchor.click(); URL.revokeObjectURL(url);
+      } catch (reason) { setError(reason instanceof Error ? reason.message : "The PDF export failed."); }
+    });
+  }
+  function questionNumber(questionId: string) {
+    if (!generated) return 0;
+    const index = generated.sections.flatMap((section) => section.groups.flatMap((group) => group.questions)).findIndex((question) => question.id === questionId);
+    return index < 0 ? 0 : index + 1;
+  }
 
   return <div className="mt-8 space-y-6 print:mt-0">
-    {recent.length ? <section className="rounded-2xl border border-[#e4eae5] bg-white p-5 print:hidden"><h2 className="font-semibold">Recent generated papers</h2><ul className="mt-3 divide-y">{recent.map((paper) => <li key={paper.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"><a href={`/generate?paper=${encodeURIComponent(paper.id)}`} className="font-medium text-[#2f6f4b] hover:underline">{paper.title}</a><span className="text-xs text-[#718078]">{paper.status} · {new Date(paper.updatedAt).toLocaleString()}</span></li>)}</ul></section> : null}
+    {recent.length ? <section className="rounded-2xl border border-[#e4eae5] bg-white p-5 print:hidden"><h2 className="font-semibold">Recent generated papers</h2><ul className="mt-3 divide-y">{recent.map((paper) => <li key={paper.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm"><a href={`/generate?paper=${encodeURIComponent(paper.id)}`} className="font-medium text-[#2f6f4b] hover:underline">{paper.title}</a><span className="text-xs text-[#718078]">{paper.status} · {new Date(paper.updatedAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })}</span></li>)}</ul></section> : null}
     <section className="rounded-3xl border border-[#e4eae5] bg-white p-6 shadow-sm print:hidden">
       <h2 className="text-lg font-semibold">Generate a test paper</h2>
       <p className="mt-1 text-sm text-[#5a6a62]">Choose a saved template, select owned Library resources, then allocate marks before generating.</p>
@@ -172,14 +244,34 @@ export function GenerationWorkspace({ templates, resources, initialGenerated, re
     {error ? <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-700 print:hidden">{error}</p> : null}
 
     {generated ? <section className="space-y-5 rounded-3xl border border-[#e4eae5] bg-white p-6 shadow-sm print:border-0 print:p-0 print:shadow-none">
-      <div className="flex flex-wrap items-start justify-between gap-3 print:hidden"><div><h2 className="text-2xl font-semibold">{generated.title}</h2><p className="mt-1 text-sm text-[#5a6a62]">Generated paper · {formatMark(generated.totalMarks)} marks · {generated.status ?? "review"}</p></div>{generated.status !== "failed" ? <div className="flex flex-wrap gap-2"><button type="button" disabled={pending} onClick={saveEdits} className="rounded-lg border px-3 py-2 text-sm">Save edits</button><button type="button" disabled={pending} onClick={() => downloadDocx(false)} className="rounded-lg border px-3 py-2 text-sm">Download DOCX</button><button type="button" disabled={pending} onClick={() => downloadDocx(true)} className="rounded-lg border px-3 py-2 text-sm">DOCX + answer key</button><button type="button" onClick={() => printPaper(false)} className="rounded-lg border px-3 py-2 text-sm">Print / PDF</button><button type="button" onClick={() => printPaper(true)} className="rounded-lg border px-3 py-2 text-sm">Print answer key</button><label className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm"><input type="checkbox" checked={answerKeyVisible} onChange={(event) => setAnswerKeyVisible(event.target.checked)} />Show answers</label></div> : null}</div>
+      <div className="flex flex-wrap items-start justify-between gap-3 print:hidden"><div><h2 className="text-2xl font-semibold">{generated.title}</h2><p className="mt-1 text-sm text-[#5a6a62]">Generated paper · {formatMark(generated.totalMarks)} marks · {generated.status ?? "review"}</p><p aria-live="polite" className="mt-1 text-xs text-[#485b53]">{saveStatus === "saving" ? "Saving..." : saveStatus === "saved" ? "Saved" : saveStatus === "error" ? error : ""}</p></div>{generated.status !== "failed" ? <div className="flex flex-wrap gap-2"><button type="button" disabled={pending} onClick={saveEdits} className="rounded-lg border px-3 py-2 text-sm">{saveStatus === "saving" ? "Saving..." : "Save edits"}</button><button type="button" disabled={pending} onClick={() => downloadDocx(false)} className="rounded-lg border px-3 py-2 text-sm">Download DOCX</button><button type="button" disabled={pending} onClick={() => downloadDocx(true)} className="rounded-lg border px-3 py-2 text-sm">DOCX + answer key</button><button type="button" disabled={pending} onClick={() => downloadPdf(false)} className="rounded-lg border px-3 py-2 text-sm">Download PDF</button><button type="button" disabled={pending} onClick={() => downloadPdf(true)} className="rounded-lg border px-3 py-2 text-sm">PDF + answer key</button></div> : null}</div>
       {generated.status === "failed" ? <p role="alert" className="rounded-xl bg-red-50 p-3 text-sm text-red-800">Generation stopped after a validation or model error. {generated.generationError ?? "The saved questions are incomplete."} Any earlier validated batches remain available for review; this incomplete paper cannot be exported.</p> : null}
-      {generated.warnings.map((warning) => <p key={warning} className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900">{warning}</p>)}
+      {generated.warnings.map((warning) => <p key={warning} className="rounded-xl bg-amber-50 p-3 text-sm text-amber-900 print:hidden">{warning}</p>)}
+      <div className="rounded-2xl border border-[#e4eae5] p-4 print:border-0 print:p-0">
+        <div className="grid gap-3 md:grid-cols-2 print:hidden">
+          {(["schoolName", "examTitle", "subject", "className", "date", "duration"] as const).map((key) => <label key={key} className="text-sm font-medium"><span>{key === "className" ? "Class" : key === "examTitle" ? "Exam title" : key === "schoolName" ? "School name" : key.charAt(0).toUpperCase() + key.slice(1)}</span><input value={generated.header?.[key] ?? ""} onChange={(event) => updateHeader(key, event.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2" /></label>)}
+          <label className="text-sm font-medium md:col-span-2">General instructions<textarea value={generated.header?.generalInstructions ?? ""} onChange={(event) => updateHeader("generalInstructions", event.target.value)} rows={3} className="mt-1 w-full rounded-lg border px-3 py-2" /></label>
+        </div>
+        <div>
+          {generated.header?.schoolName ? <p className="text-center font-bold">{generated.header.schoolName}</p> : null}
+          {generated.header?.examTitle ? <h2 className="text-center text-xl font-bold">{generated.header.examTitle}</h2> : <h2 className="text-center text-xl font-bold">{generated.title}</h2>}
+          <div className="mt-3 grid grid-cols-[1fr_auto] gap-6">
+            <div className="text-left">
+              {generated.header?.subject ? <p>{generated.header.subject}</p> : null}
+              {generated.header?.className ? <p>{generated.header.className}</p> : null}
+              {generated.header?.date ? <p>{generated.header.date}</p> : null}
+              {generated.header?.duration ? <p>{generated.header.duration}</p> : null}
+            </div>
+            <p className="text-right font-bold">Maximum marks: {formatMark(generated.totalMarks)}</p>
+          </div>
+          {generated.header?.generalInstructions ? <div className="mt-4"><p className="font-bold">Instructions</p><p className="mt-1 text-sm">{generated.header.generalInstructions}</p></div> : null}
+        </div>
+      </div>
       <div className="overflow-x-auto print:hidden"><table className="w-full min-w-[540px] text-left text-sm"><thead><tr className="border-b text-xs uppercase text-[#718078]"><th className="p-2">Resource</th><th className="p-2">Target</th><th className="p-2">Achieved</th><th className="p-2">Difference</th></tr></thead><tbody>{generated.resourceRows.map((row) => <tr key={row.resourceId} className="border-b"><th className="p-2 font-medium">{row.resourceName}</th><td className="p-2">{formatMark(row.targetMarks)}</td><td className="p-2">{formatMark(row.achievedMarks)}</td><td className={`p-2 ${row.difference ? "text-amber-800" : ""}`}>{row.difference > 0 ? "+" : ""}{formatMark(row.difference)}</td></tr>)}</tbody></table></div>
       {generated.validation.map((result) => <p key={`${result.groupId}-${result.resourceId}`} className="text-xs text-[#718078] print:hidden">{groups.find((group) => group.id === result.groupId)?.label ?? result.groupId} · {resources.find((resource) => resource.id === result.resourceId)?.name ?? result.resourceId}: {result.passed ? "validated" : result.errors.join(" ")}{result.retries ? ` · passed after ${result.retries} retry` : ""}</p>)}
-      {generated.sections.map((section) => <article key={section.id} className="break-inside-avoid"><h3 className="border-b pb-2 text-xl font-semibold">{section.implicit ? "Unsectioned" : section.name}</h3>{section.groups.map((group) => <div key={group.id} className="mt-4 break-inside-avoid"><h4 className="font-semibold">{group.label}</h4><p className="mt-1 text-sm text-[#5a6a62]">Answer any {group.attempt} of the following {group.offered} questions. Each question carries {formatMark(group.marksEach)} marks. Group contribution: {formatMark(calculateAttemptedMarks([{ attempt: group.attempt, marksEach: group.marksEach }]))} marks.</p><ol className="mt-3 list-decimal space-y-4 pl-6">{group.questions.map((question) => <li key={question.id} className="pl-1"><div className="print:hidden"><textarea aria-label="Edit question text" value={question.text} onChange={(event) => updateQuestion(question.id, "text", event.target.value)} rows={2} className="w-full rounded-lg border p-2 text-sm" />{question.options?.length ? <fieldset className="mt-2 space-y-2">{question.options.map((option, index) => <label key={index} className="flex items-center gap-2 text-sm"><input type="radio" name={`correct-${question.id}`} checked={question.correctIndex === index} onChange={() => updateCorrectOption(question.id, index)} aria-label={`Mark option ${String.fromCharCode(65 + index)} correct`} /><span>{String.fromCharCode(65 + index)}.</span><input aria-label={`Edit option ${String.fromCharCode(65 + index)}`} value={option} onChange={(event) => updateOption(question.id, index, event.target.value)} className="min-w-0 flex-1 rounded border p-1.5" /></label>)}</fieldset> : null}<div className="mt-2 flex flex-wrap items-center gap-2"><button type="button" disabled={pending} onClick={() => regenerate(question.id)} className="rounded-lg border px-2.5 py-1.5 text-xs">Regenerate content</button><span className="text-xs text-[#718078]">{resources.find((resource) => resource.id === question.resourceId)?.name ?? question.resourceId} · {question.sourceChunkId}</span></div><label className="mt-2 block text-xs text-[#5a6a62]">Answer key<textarea aria-label="Edit answer" value={question.answer} onChange={(event) => updateQuestion(question.id, "answer", event.target.value)} rows={2} className="mt-1 w-full rounded-lg border p-2 text-sm" /></label></div><p className="hidden text-sm print:block">{question.text}</p>{question.options?.length ? <ol type="A" className="hidden list-[upper-alpha] pl-8 print:list-item">{question.options.map((option, index) => <li key={index}>{option}{question.correctIndex === index && answerKeyVisible ? " ✓" : ""}</li>)}</ol> : null}{answerKeyVisible ? <p className="mt-1 text-sm text-[#485b53]"><strong>Answer:</strong> {question.answer}</p> : null}</li>)}</ol></div>)}<p className="mt-4 border-t pt-2 text-right text-sm font-semibold">Section total: {formatMark(calculateAttemptedMarks(section.groups))} marks</p></article>)}
+      {generated.sections.map((section) => <article key={section.id}><h3 className="border-b pb-2 text-center text-xl font-bold">{section.implicit ? "Unsectioned" : section.name}</h3>{section.groups.map((group) => <div key={group.id} className="mt-4"><div className="flex items-start justify-between gap-4"><h4 className="font-bold">{group.label}</h4><p className="text-right text-sm font-semibold">{formatMark(calculateAttemptedMarks([{ attempt: group.attempt, marksEach: group.marksEach }]))} marks</p></div><p className="mt-1 text-sm text-[#5a6a62] print:hidden">{groupInstruction(group.offered, group.attempt, group.marksEach)} Group contribution: {formatMark(calculateAttemptedMarks([{ attempt: group.attempt, marksEach: group.marksEach }]))} marks.</p><ol className="mt-3 list-none space-y-4">{group.questions.map((question) => <li key={question.id} className="break-inside-avoid pl-1"><div className="print:hidden"><textarea aria-label="Edit question text" value={question.text} onChange={(event) => updateQuestion(question.id, "text", event.target.value)} rows={2} className="w-full rounded-lg border p-2 text-sm" />{question.options?.length ? <fieldset className="mt-2 space-y-2">{question.options.map((option, index) => <label key={index} className="flex items-center gap-2 text-sm"><input type="radio" name={`correct-${question.id}`} checked={question.correctIndex === index} onChange={() => updateCorrectOption(question.id, index)} aria-label={`Mark option ${String.fromCharCode(65 + index)} correct`} /><span>{String.fromCharCode(65 + index)}.</span><input aria-label={`Edit option ${String.fromCharCode(65 + index)}`} value={option} onChange={(event) => updateOption(question.id, index, event.target.value)} className="min-w-0 flex-1 rounded border p-1.5" /></label>)}</fieldset> : null}<div className="mt-2 flex flex-wrap items-center gap-2"><button type="button" disabled={pending} onClick={() => regenerate(question.id)} className="rounded-lg border px-2.5 py-1.5 text-xs">Regenerate content</button><span className="text-xs text-[#718078]">{resources.find((resource) => resource.id === question.resourceId)?.name ?? question.resourceId} · {question.sourceChunkId}</span></div><label className="mt-2 block text-xs text-[#5a6a62]">Answer key<textarea aria-label="Edit answer" value={question.answer} onChange={(event) => updateQuestion(question.id, "answer", event.target.value)} rows={2} className="mt-1 w-full rounded-lg border p-2 text-sm" /></label></div><p className="hidden text-sm print:block"><span>{questionNumber(question.id)}. </span>{studentQuestionText(question.text)}</p>{question.options?.length ? <ol type="A" className="hidden pl-8 print:block">{question.options.map((option, index) => <li key={index}>{String.fromCharCode(65 + index)}. {option}</li>)}</ol> : null}</li>)}</ol></div>)}<p className="mt-4 border-t pt-2 text-right text-sm font-semibold print:hidden">Section total: {formatMark(calculateAttemptedMarks(section.groups))} marks</p></article>)}
       <p className="border-t pt-3 text-right text-sm font-semibold">Paper total: {formatMark(generated.totalMarks)} marks</p>
     </section> : null}
-    <style jsx global>{`@media print { body { background: white !important; } @page { margin: 18mm; } }`}</style>
+    <style jsx global>{`@media print { body { background: white !important; } @page { size: A4; margin: 18mm; } }`}</style>
   </div>;
 }

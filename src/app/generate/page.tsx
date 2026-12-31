@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { type SectionDraft, type TemplateDraft } from "@/lib/test-templates";
+import { studentQuestionText } from "@/lib/test-paper-generation";
 import { CreateTestForm } from "./CreateTestForm";
 import { TemplateHub } from "./TemplateHub";
 import type { Generated } from "./GenerationWorkspace";
@@ -49,7 +50,9 @@ export default async function GeneratePage({ searchParams }: { searchParams: Pro
   const initialGenerated: Generated | null = requestedRecord ? (() => {
     const paper = requestedRecord.paper as unknown as Omit<Generated, "id" | "validation">;
     const validation = requestedRecord.validation as unknown as { groups?: Generated["validation"]; generationError?: string };
-    return { ...paper, id: requestedRecord.id, validation: validation.groups ?? [], status: requestedRecord.status, generationError: validation.generationError } as Generated;
+    const questions = paper.questions.map((question) => ({ ...question, text: studentQuestionText(question.text) }));
+    const sections = paper.sections.map((section) => ({ ...section, groups: section.groups.map((group) => ({ ...group, questions: group.questions.map((question) => ({ ...question, text: studentQuestionText(question.text) })) })) }));
+    return { ...paper, questions, sections, id: requestedRecord.id, validation: validation.groups ?? [], status: requestedRecord.status, generationError: validation.generationError } as Generated;
   })() : null;
   const folderById = new Map(folders.map((folder) => [folder.id, folder]));
   const resources = docs.map((doc) => {
@@ -63,5 +66,5 @@ export default async function GeneratePage({ searchParams }: { searchParams: Pro
     return { id: record.id, title: paper.title || "Generated test paper", status: record.status, updatedAt: record.updatedAt.toISOString() };
   });
 
-  return <main className="min-h-screen bg-[#f5f8f6] p-4 md:p-8"><div className="mx-auto max-w-6xl"><Link href="/papers" className="text-sm font-medium text-[#2f6f4b] hover:underline">My Papers</Link><h1 className="mt-3 text-3xl font-semibold tracking-tight text-[#1f2d27]">Create Test</h1><p className="mt-2 text-sm text-[#5a6a62]">Choose a saved paper structure, source materials, and marks allocation.</p><TemplateHub templates={templates} resources={resources} initialGenerated={initialGenerated} recentPapers={recentPapers} /></div></main>;
+  return <main className="min-h-screen bg-[#f5f8f6] p-4 md:p-8"><div className="mx-auto max-w-6xl"><div className="print:hidden"><Link href="/papers" className="text-sm font-medium text-[#2f6f4b] hover:underline">My Papers</Link><h1 className="mt-3 text-3xl font-semibold tracking-tight text-[#1f2d27]">Create Test</h1><p className="mt-2 text-sm text-[#5a6a62]">Choose a saved paper structure, source materials, and marks allocation.</p></div><TemplateHub templates={templates} resources={resources} initialGenerated={initialGenerated} recentPapers={recentPapers} /></div></main>;
 }

@@ -6,10 +6,11 @@ import { auth } from "@/auth";
 import { prisma } from "@/lib/prisma";
 import { supabaseAdmin, STORAGE_BUCKET, assertPrivateStorageBucket } from "@/lib/supabase";
 import type { SectionDraft, TemplateDraft } from "@/lib/test-templates";
-import { allocateQuestionSlots, buildChunks, calculateAttemptedMarks, cleanMark, marksEqual, questionsForTemplate, retrieveRelevantChunks, templateGroups, validateGeneratedGroup, validateTemplateForGeneration, type GeneratedQuestion, type GenerationResource, type GroupAllocation, type PaperSection, type SourceChunk } from "@/lib/test-paper-generation";
+import { allocateQuestionSlots, buildChunks, calculateAttemptedMarks, cleanMark, marksEqual, questionsForTemplate, retrieveRelevantChunks, studentQuestionText, templateGroups, validateGeneratedGroup, validateTemplateForGeneration, type GeneratedQuestion, type GenerationResource, type GroupAllocation, type PaperHeader, type PaperSection, type SourceChunk } from "@/lib/test-paper-generation";
 import { generateGroupQuestions } from "@/lib/question-generation";
 import { hasUsableExtractedText } from "@/lib/test-paper-extraction";
 import { createGeneratedPaperDocx } from "@/lib/test-paper-docx";
+import { createGeneratedPaperPdf } from "@/lib/test-paper-pdf";
 
 async function requireOwner() {
   const userId = (await auth())?.user?.id;
@@ -104,6 +105,20 @@ export async function generatePaper(templateId: string, resourceIds: string[], m
   }
   const title = template.testTitle || template.name;
   const resourceRows = allocation.rows.map((row) => ({ ...row, resourceName: resources.find((item) => item.id === row.resourceId)?.name ?? row.resourceId }));
+  const paperHeader: PaperHeader = { schoolName: template.schoolName ?? "", examTitle: template.testTitle ?? template.name, subject: template.subject ?? "", className: template.className ?? "", date: "", duration: template.duration ?? "", generalInstructions: "" };
+  const usedChunkIdsByResource = new Map<string, Set<string>>();
+  const selectChunks = (resourceId: string, groupLabel: string, isLongAnswer: boolean) => {
+    const available = chunks.filter((chunk) => chunk.resourceId === resourceId && !(usedChunkIdsByResource.get(resourceId)?.has(chunk.id) ?? false));
+    if (!isLongAnswer) return retrieveRelevantChunks(available, groupLabel, 3);
+    const relevant = retrieveRelevantChunks(available, groupLabel, 2);
+    const selected = new Set(relevant.map((chunk) => chunk.id));
+    for (const chunk of relevant) {
+      const index = available.findIndex((item) => item.id === chunk.id);
+      const consecutive = available[index + 1];
+      if (consecutive) selected.add(consecutive.id);
+    }
+    return available.filter((chunk) => selected.has(chunk.id)).slice(0, 3);
+  };
   const record = await prisma.generatedPaper.create({
     data: {
       id: generationId, userId, templateId,
@@ -113,7 +128,10 @@ export async function generatePaper(templateId: string, resourceIds: string[], m
         resourceGroupAttemptedMarks: allocation.rows, slotAssignments: allocation.slots,
         questionAssignments: questionAssignments.map((assignment, index) => ({ questionIndex: index, groupId: assignment.group.groupId, resourceId: assignment.resourceId, slotId: assignment.slotId })), sourceChunks: [],
       } as unknown as Prisma.InputJsonValue,
-      paper: { title, sections: [], questions: [], totalMarks: allocation.paperTotal, resourceRows, warnings: [] } as unknown as Prisma.InputJsonValue,
+      paper: {
+        title, sections: [], questions: [], totalMarks: allocation.paperTotal, resourceRows, warnings: [],
+        header: paperHeader,
+      } as unknown as Prisma.InputJsonValue,
       validation: { passed: false, expectedQuestionCount: questionAssignments.length, actualQuestionCount: 0, groups: [], phase: "generating", completedBatches: 0, totalBatches: pairs.size, warnings: [] } as Prisma.InputJsonValue,
       status: "generating",
     }, select: { id: true },
@@ -121,20 +139,28 @@ export async function generatePaper(templateId: string, resourceIds: string[], m
   for (const assignments of pairs.values()) {
     const first = assignments[0];
     const groupLabel = `${first.group.label} ${template.subject ?? ""} ${template.testTitle ?? ""}`;
-    const resourceChunks = retrieveRelevantChunks(chunks.filter((chunk) => chunk.resourceId === first.resourceId), groupLabel);
+    const resourceChunks = selectChunks(first.resourceId, groupLabel, /long/i.test(first.group.type));
+    const fallbackChunks = resourceChunks.length ? resourceChunks : retrieveRelevantChunks(chunks.filter((chunk) => chunk.resourceId === first.resourceId), groupLabel, 3);
+    const selectedChunks = fallbackChunks;
+    for (const chunk of selectedChunks) {
+      const used = usedChunkIdsByResource.get(first.resourceId) ?? new Set<string>();
+      used.add(chunk.id);
+      usedChunkIdsByResource.set(first.resourceId, used);
+    }
     const before = [...questions.map((question) => question.text)];
+    const priorAnswers = questions.map((question) => question.answer);
     let generated;
     try {
       generated = await generateGroupQuestions({
-        group: first.group, resourceId: first.resourceId, chunks: resourceChunks,
-        assignments: assignments.map(({ slotId }) => ({ slotId })), existingTexts: before,
+        group: first.group, resourceId: first.resourceId, chunks: selectedChunks,
+        assignments: assignments.map(({ slotId }) => ({ slotId })), existingTexts: before, existingAnswers: priorAnswers,
       });
     } catch (error) {
       const message = `${first.group.label} from ${resources.find((item) => item.id === first.resourceId)?.name}: ${error instanceof Error ? error.message : "generation failed"}`;
       await prisma.generatedPaper.update({ where: { id: record.id }, data: { status: "failed", validation: { passed: false, expectedQuestionCount: questionAssignments.length, actualQuestionCount: questions.length, groups: validationResults, phase: "failed", completedBatches: validationResults.length, totalBatches: pairs.size, generationError: message } as Prisma.InputJsonValue } });
       throw new Error(message);
     }
-    const groupValidation = validateGeneratedGroup(generated.questions, assignments.length, first.group, first.resourceId, resourceChunks, before);
+    const groupValidation = validateGeneratedGroup(generated.questions, assignments.length, first.group, first.resourceId, selectedChunks, before, priorAnswers);
     validationResults.push({ groupId: first.group.groupId, resourceId: first.resourceId, retries: generated.retries, passed: groupValidation.length === 0, errors: groupValidation });
     if (groupValidation.length) {
       const message = `${first.group.label}: generated questions failed validation. ${groupValidation.join(" ")}`;
@@ -147,7 +173,7 @@ export async function generatePaper(templateId: string, resourceIds: string[], m
     await prisma.generatedPaper.update({
       where: { id: record.id },
       data: {
-        paper: { title, sections: questionsForTemplate(sections, questions), questions, totalMarks: allocation.paperTotal, resourceRows, warnings: [] } as unknown as Prisma.InputJsonValue,
+        paper: { title, sections: questionsForTemplate(sections, questions), questions, totalMarks: allocation.paperTotal, resourceRows, warnings: [], header: paperHeader } as unknown as Prisma.InputJsonValue,
         configuration: { selectedResources: resources.map(({ id, name }) => ({ id, name })), matrix, targets: resourceIds.map((id) => ({ resourceId: id, targetMarks: cleanMark(targets[id]) })), resourceGroupAttemptedMarks: allocation.rows, slotAssignments: allocation.slots, questionAssignments: questionAssignments.map((assignment, index) => ({ questionIndex: index, groupId: assignment.group.groupId, resourceId: assignment.resourceId, slotId: assignment.slotId })), sourceChunks } as unknown as Prisma.InputJsonValue,
         validation: { passed: false, expectedQuestionCount: questionAssignments.length, actualQuestionCount: questions.length, groups: validationResults, phase: "generating", completedBatches: validationResults.length, totalBatches: pairs.size } as Prisma.InputJsonValue,
       },
@@ -168,7 +194,7 @@ export async function generatePaper(templateId: string, resourceIds: string[], m
     where: { id: record.id },
     data: {
       configuration: { selectedResources: resources.map(({ id, name }) => ({ id, name })), matrix, targets: resourceIds.map((id) => ({ resourceId: id, targetMarks: cleanMark(targets[id]) })), resourceGroupAttemptedMarks: allocation.rows, slotAssignments: allocation.slots, questionAssignments: questionAssignments.map((assignment, index) => ({ questionIndex: index, groupId: assignment.group.groupId, resourceId: assignment.resourceId, slotId: assignment.slotId })), sourceChunks: usedChunks } as unknown as Prisma.InputJsonValue,
-      paper: { title, sections: paperSections, questions, totalMarks: expectedTotal, resourceRows, warnings } as unknown as Prisma.InputJsonValue,
+      paper: { title, sections: paperSections, questions, totalMarks: expectedTotal, resourceRows, warnings, header: paperHeader } as unknown as Prisma.InputJsonValue,
       validation: { passed: validationResults.every((result) => result.passed), expectedQuestionCount: expectedCount, actualQuestionCount: questions.length, expectedTotal, calculatedTotal: calculateAttemptedMarks(allocation.groupAllocations), groups: validationResults, phase: "complete", completedBatches: pairs.size, totalBatches: pairs.size, warnings } as Prisma.InputJsonValue,
       status: warnings.length ? "review" : "ready",
     },
@@ -177,7 +203,7 @@ export async function generatePaper(templateId: string, resourceIds: string[], m
   return { id: record.id, title, sections: paperSections, questions, totalMarks: expectedTotal, resourceRows, warnings, validation: validationResults, status: warnings.length ? "review" : "ready" };
 }
 
-export async function updateGeneratedPaper(paperId: string, proposed: Pick<GeneratedQuestion, "id" | "text" | "answer" | "options" | "correctIndex">[]) {
+export async function updateGeneratedPaper(paperId: string, proposed: Pick<GeneratedQuestion, "id" | "text" | "answer" | "options" | "correctIndex">[], header?: PaperHeader) {
   const userId = await requireOwner();
   const record = await prisma.generatedPaper.findFirst({ where: { id: paperId, userId } });
   if (!record) throw new Error("Generated paper not found.");
@@ -195,14 +221,19 @@ export async function updateGeneratedPaper(paperId: string, proposed: Pick<Gener
     }
     if (/fill/i.test(question.type) && !/_{2,}|\[blank\]|<blank>|\(\s*\)/i.test(edited.text)) throw new Error("Fill-in questions must keep a visible blank marker.");
     if (/true.?false/i.test(question.type) && !/^(true|false)$/i.test(edited.answer.trim())) throw new Error("True/False answers must be True or False.");
-    return { ...question, text: edited.text.trim(), answer: edited.answer.trim(), ...(question.options ? { options: edited.options!.map((option) => option.trim()), correctIndex: edited.correctIndex! } : {}) };
+    return { ...question, text: studentQuestionText(edited.text.trim()), answer: edited.answer.trim(), ...(question.options ? { options: edited.options!.map((option) => option.trim()), correctIndex: edited.correctIndex! } : {}) };
   });
   for (let index = 0; index < questions.length; index += 1) {
     if (questions.some((question, otherIndex) => otherIndex < index && question.text.toLowerCase().replace(/[^a-z0-9]/g, "") === questions[index].text.toLowerCase().replace(/[^a-z0-9]/g, ""))) throw new Error("Question edits created a duplicate. Make each question distinct.");
   }
   const paperSections = (record.paper as unknown as { sections: PaperSection[] }).sections.map((section) => ({ ...section, groups: section.groups.map((group) => ({ ...group, questions: questions.filter((question) => question.groupId === group.id) })) }));
   const validation = record.validation as unknown as Record<string, unknown>;
-  await prisma.generatedPaper.update({ where: { id: paperId }, data: { paper: { ...saved, questions, sections: paperSections } as unknown as Prisma.InputJsonValue, validation: { ...validation, teacherEdited: true } as Prisma.InputJsonValue, status: "review" } });
+  const cleanHeader = header ? {
+    schoolName: header.schoolName.trim(), examTitle: header.examTitle.trim(), subject: header.subject.trim(),
+    className: header.className.trim(), date: header.date.trim(), duration: header.duration.trim(),
+    generalInstructions: header.generalInstructions.trim(),
+  } : undefined;
+  await prisma.generatedPaper.update({ where: { id: paperId }, data: { paper: { ...saved, ...(cleanHeader ? { header: cleanHeader } : {}), questions, sections: paperSections } as unknown as Prisma.InputJsonValue, validation: { ...validation, teacherEdited: true } as Prisma.InputJsonValue, status: "review" } });
   revalidatePath("/generate");
   return { ok: true };
 }
@@ -219,7 +250,8 @@ export async function regeneratePaperQuestion(paperId: string, questionId: strin
   if (!chunk) throw new Error("The original source chunk was not saved, so this question cannot be regenerated safely.");
   const group = templateGroups((record.templateSnapshot as unknown as TemplateDraft).sections).find((item) => item.groupId === old.groupId);
   if (!group) throw new Error("The original question group is missing from this generation record.");
-  const { questions } = await generateGroupQuestions({ group, resourceId: old.resourceId, chunks: [chunk], assignments: [{ slotId: old.slotId }], existingTexts: saved.questions.filter((item) => item.id !== old.id).map((item) => item.text) });
+  const otherQuestions = saved.questions.filter((item) => item.id !== old.id);
+  const { questions } = await generateGroupQuestions({ group, resourceId: old.resourceId, chunks: [chunk], assignments: [{ slotId: old.slotId }], existingTexts: otherQuestions.map((item) => item.text), existingAnswers: otherQuestions.map((item) => item.answer) });
   const replacement = { ...questions[0], id: old.id, slotId: old.slotId, groupId: old.groupId, sectionId: old.sectionId, type: old.type, marksEach: old.marksEach, resourceId: old.resourceId, sourceChunkId: old.sourceChunkId };
   const content = { ...saved, questions: saved.questions.map((item) => item.id === old.id ? replacement : item), sections: saved.sections.map((section) => ({ ...section, groups: section.groups.map((item) => ({ ...item, questions: item.questions.map((question) => question.id === old.id ? replacement : question) })) })) };
   const validation = record.validation as unknown as Record<string, unknown>;
@@ -232,9 +264,18 @@ export async function exportGeneratedPaperDocx(paperId: string, includeAnswers: 
   const userId = await requireOwner();
   const record = await prisma.generatedPaper.findFirst({ where: { id: paperId, userId } });
   if (!record) throw new Error("Generated paper not found.");
-  const paper = record.paper as unknown as { title: string; sections: PaperSection[]; totalMarks: number };
+  const paper = record.paper as unknown as { title: string; sections: PaperSection[]; totalMarks: number; header?: PaperHeader };
   const docx = createGeneratedPaperDocx(paper, includeAnswers);
   return { fileName: docx.fileName, base64: docx.buffer.toString("base64") };
+}
+
+export async function exportGeneratedPaperPdf(paperId: string, includeAnswers: boolean) {
+  const userId = await requireOwner();
+  const record = await prisma.generatedPaper.findFirst({ where: { id: paperId, userId } });
+  if (!record) throw new Error("Generated paper not found.");
+  const paper = record.paper as unknown as { title: string; sections: PaperSection[]; totalMarks: number; header?: PaperHeader };
+  const pdf = await createGeneratedPaperPdf(paper, includeAnswers);
+  return { fileName: pdf.fileName, base64: pdf.buffer.toString("base64") };
 }
 
 export async function loadGeneratedPaper(paperId: string) {

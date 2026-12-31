@@ -42,3 +42,67 @@ input,
 select {
   font: inherit;
 }
+
+.cp-page {
+  min-height: 100vh;
+  padding: 1.25rem;
+}
+
+.cp-container {
+  width: 100%;
+  max-width: 72rem;
+  margin-inline: auto;
+}
+
+.cp-card {
+  border: 1px solid #e4eae5;
+  border-radius: 1.25rem;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(31 45 39 / 0.04);
+}
+
+.cp-card-pad {
+  padding: 1.25rem;
+}
+
+.cp-input {
+  width: 100%;
+  border: 1px solid #d8e0d9;
+  border-radius: 0.75rem;
+  background: #fff;
+  padding: 0.65rem 0.875rem;
+  color: #1f2d27;
+  outline: none;
+}
+
+.cp-input:focus {
+  border-color: #2f6f4b;
+  box-shadow: 0 0 0 3px #dfeee5;
+}
+
+.cp-muted {
+  color: #5a6a62;
+}
+
+.cp-heading {
+  font-size: 1.75rem;
+  line-height: 2.15rem;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  color: #1f2d27;
+}
+
+.cp-empty {
+  border: 1px dashed #cddbd1;
+  border-radius: 1.25rem;
+  background: #f7faf7;
+  padding: 2.5rem 1.25rem;
+  text-align: center;
+  color: #5a6a62;
+}
+
+@media (min-width: 768px) {
+  .cp-page { padding: 2rem; }
+  .cp-card-pad { padding: 1.5rem; }
+  .cp-heading { font-size: 2rem; line-height: 2.5rem; }
+}

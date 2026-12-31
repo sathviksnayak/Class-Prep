@@ -1,6 +1,7 @@
 import type { QuestionTypeDraft, SectionDraft } from "@/lib/test-templates";
 import { calculateAttemptedMarks, cleanMark, formatMark, marksEqual } from "./mark-calculations.js";
-export { calculateAttemptedMarks, cleanMark, formatMark, marksEqual } from "./mark-calculations.js";
+export { calculateAttemptedMarks, cleanMark, formatMark, groupInstruction, marksEqual } from "./mark-calculations.js";
+export { studentQuestionText } from "./mark-calculations.js";
 
 export type GenerationResource = { id: string; name: string; text: string };
 export type GroupAllocation = { groupId: string; sectionId: string; type: string; label: string; offered: number; attempt: number; marksEach: number };
@@ -11,7 +12,16 @@ export type AllocationResult = { slots: QuestionSlot[]; rows: AllocationRow[]; g
 export type SourceChunk = { id: string; resourceId: string; resourceName: string; heading: string | null; text: string };
 export type GeneratedQuestion = {
   id: string; slotId: string; groupId: string; sectionId: string; type: string; marksEach: number;
-  resourceId: string; sourceChunkId: string; text: string; answer: string; options?: string[]; correctIndex?: number;
+  resourceId: string; sourceChunkId: string; text: string; answer: string; answerPoints?: string[]; options?: string[]; correctIndex?: number;
+};
+export type PaperHeader = {
+  schoolName: string;
+  examTitle: string;
+  subject: string;
+  className: string;
+  date: string;
+  duration: string;
+  generalInstructions: string;
 };
 export type PaperSection = { id: string; name: string; implicit?: boolean; groups: { id: string; type: string; label: string; offered: number; attempt: number; marksEach: number; questions: GeneratedQuestion[] }[] };
 
@@ -184,12 +194,14 @@ export function retrieveRelevantChunks(chunks: readonly SourceChunk[], query: st
 
 export function validateGeneratedGroup(
   questions: GeneratedQuestion[], expected: number, group: GroupAllocation, assignedResourceId: string,
-  chunks: readonly SourceChunk[], alreadyGeneratedTexts: readonly string[],
+  chunks: readonly SourceChunk[], alreadyGeneratedTexts: readonly string[], alreadyGeneratedAnswers: readonly string[] = [],
 ): string[] {
   const errors: string[] = [];
   if (questions.length !== expected) errors.push(`Expected ${expected} questions; received ${questions.length}.`);
   const chunksById = new Map(chunks.map((item) => [item.id, item]));
   const seen: string[] = [...alreadyGeneratedTexts];
+  const normalizedAnswer = (value: string) => value.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const seenAnswers = new Set(alreadyGeneratedAnswers.map(normalizedAnswer));
   for (const [index, question] of questions.entries()) {
     const chunk = chunksById.get(question.sourceChunkId);
     if (!chunk) errors.push(`Question ${index + 1} cites a missing source chunk.`);
@@ -198,6 +210,10 @@ export function validateGeneratedGroup(
     if (!question.text?.trim() || !question.answer?.trim()) errors.push(`Question ${index + 1} is missing question text or answer.`);
     if (isNearDuplicateQuestion(question.text, seen)) errors.push(`Question ${index + 1} duplicates or closely resembles another question.`);
     seen.push(question.text);
+    if (/short|long/i.test(group.type) && question.options?.length) errors.push(`Question ${index + 1} is a Short/Long Answer but contains options.`);
+    const answerKey = normalizedAnswer(question.answer);
+    if (answerKey && seenAnswers.has(answerKey)) errors.push(`Question ${index + 1} repeats an answer already used by another question.`);
+    seenAnswers.add(answerKey);
     if (/mcq|multiple.choice/i.test(group.type)) {
       const options = question.options ?? [];
       const correctIndex = question.correctIndex;
@@ -207,6 +223,12 @@ export function validateGeneratedGroup(
     }
     if (/fill/i.test(group.type) && !/_{2,}|\[blank\]|<blank>|\(\s*\)/i.test(question.text)) errors.push(`Fill-in question ${index + 1} needs a visible blank marker.`);
     if (/true.?false/i.test(group.type) && !/^(true|false)$/i.test(question.answer.trim())) errors.push(`True/False answer ${index + 1} must be True or False.`);
+    if (/long/i.test(group.type) && group.marksEach >= 9) {
+      const answerPoints = (question as GeneratedQuestion & { answerPoints?: string[] }).answerPoints ?? [];
+      const pointCount = Math.max(answerPoints.filter((point) => point.trim()).length, (question.answer.match(/(?:^|\n)\s*(?:[-*•]|\d+[.)])\s+/g) ?? []).length);
+      const unsupported = /\b(source|text|chunk|provided material|supplied (?:text|chunk|material))\b.{0,40}\b(?:does not|cannot|can't|doesn't)\s+(?:support|provide)\b/i.test(question.answer);
+      if (pointCount < 3 && !unsupported) errors.push(`9-mark question ${index + 1} answer key must list at least three source-supported points or explicitly report unsupported source depth.`);
+    }
   }
   return [...new Set(errors)];
 }
