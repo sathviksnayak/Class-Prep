@@ -11,8 +11,153 @@ import { generateGroupQuestions } from "../src/lib/question-generation.ts";
 import { createGeneratedPaperDocx } from "../src/lib/test-paper-docx.ts";
 import { createGeneratedPaperPdf } from "../src/lib/test-paper-pdf.ts";
 import { generatedPaperDeleteWhere } from "../src/lib/paper-ownership.ts";
-import { selectLessonPlanChunks } from "../src/lib/lesson-plan.ts";
+import { generateLessonPlan, selectLessonPlanChunks } from "../src/lib/lesson-plan.ts";
 import { deflateRawSync } from "node:zlib";
+import { uploadDocumentWithSignedUrl } from "../src/lib/supabase-browser.ts";
+
+test("browser signed upload accepts files larger than 5 MB", async () => {
+  const previousUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const previousKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  const previousFetch = globalThis.fetch;
+  process.env.NEXT_PUBLIC_SUPABASE_URL = "https://example.supabase.co";
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = "test-anon-key";
+  let uploadedSize = 0;
+  globalThis.fetch = async (_url, init) => {
+    const body = init.body;
+    if (body instanceof FormData) uploadedSize = body.get("")?.size ?? 0;
+    return new Response(JSON.stringify({ Key: "test" }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+  try {
+    const file = new File([new Uint8Array(6 * 1024 * 1024)], "module.pdf", { type: "application/pdf" });
+    const result = await uploadDocumentWithSignedUrl(file, {
+      path: "user/root/module.pdf",
+      token: "test-token",
+      contentType: "application/pdf",
+      bucket: "documents",
+    });
+    assert.equal(result.error, null);
+    assert.equal(uploadedSize, file.size);
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+    else process.env.NEXT_PUBLIC_SUPABASE_URL = previousUrl;
+    if (previousKey === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    else process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = previousKey;
+  }
+});
+
+test("lesson generation sets completion controls and keeps the request under 9,000 characters", async () => {
+  const previousKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "test-only";
+  let requestBody;
+  let generatedPlan;
+  try {
+    generatedPlan = await generateLessonPlan({
+      topic: "Photosynthesis",
+      className: "Grade 8",
+      periodMinutes: 40,
+      chunks: [{ id: "chunk-1", resourceId: "resource-1", resourceName: "Science", heading: "Photosynthesis", text: "Plants convert light into chemical energy." }],
+      fetcher: async (_url, init) => {
+        requestBody = JSON.parse(init.body);
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({
+            title: "Photosynthesis",
+            topic: "Photosynthesis",
+            className: "Grade 8",
+            periodMinutes: 40,
+            objectives: ["Explain photosynthesis"],
+            timedSections: [{ title: "Introduction", minutes: 40, activity: "Discuss the process" }],
+            teachingPoints: ["Light powers the process [chunk-1]"],
+            examples: ["A plant leaf"],
+            questionsToAsk: ["What does a plant need?"],
+            homework: ["Review the process"],
+            sourceCoverage: { supported: true, message: "", chunkIds: ["chunk-1"] },
+          }) }, finish_reason: "stop" }],
+        }), { status: 200, headers: { "Content-Type": "application/json" } });
+      },
+    });
+  } finally {
+    if (previousKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = previousKey;
+  }
+  assert.equal(requestBody.max_completion_tokens, 2000);
+  assert.equal(requestBody.reasoning_effort, "low");
+  assert.ok(JSON.stringify(requestBody).length < 9000);
+  assert.deepEqual(generatedPlan.sourceCoverage.chunkIds, ["chunk-1"]);
+  assert.equal(generatedPlan.teachingPoints[0], "Light powers the process");
+});
+
+test("lesson generation warns when selected material does not match the topic", async () => {
+  const previousKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "test-only";
+  let generatedPlan;
+  try {
+    generatedPlan = await generateLessonPlan({
+      topic: "Photosynthesis",
+      className: "Grade 8",
+      periodMinutes: 40,
+      chunks: [{ id: "chunk-1", resourceId: "resource-1", resourceName: "History", heading: "History", text: "The ancient kingdom built a monument." }],
+      fetcher: async () => new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({
+          title: "History",
+          topic: "Photosynthesis",
+          className: "Grade 8",
+          periodMinutes: 40,
+          objectives: ["Review history"],
+          timedSections: [{ title: "Introduction", minutes: 40, activity: "Discuss history" }],
+          teachingPoints: ["A monument was built"],
+          examples: ["The kingdom"],
+          questionsToAsk: ["When was it built?"],
+          homework: ["Review"],
+          sourceCoverage: { supported: true, message: "", chunkIds: [] },
+        }) }, finish_reason: "stop" }],
+      }), { status: 200 }),
+    });
+  } finally {
+    if (previousKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = previousKey;
+  }
+  assert.equal(generatedPlan.sourceCoverage.supported, false);
+  assert.match(generatedPlan.sourceCoverage.message, /image or scan/i);
+});
+
+test("lesson generation halves chunk text after a 413 and never resends the same request", async () => {
+  const previousKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "test-only";
+  const requests = [];
+  const plan = {
+    title: "Photosynthesis",
+    topic: "Photosynthesis",
+    className: "Grade 8",
+    periodMinutes: 40,
+    objectives: ["Explain photosynthesis"],
+    timedSections: [{ title: "Introduction", minutes: 40, activity: "Discuss the process" }],
+    teachingPoints: ["Light powers the process"],
+    examples: ["A plant leaf"],
+    questionsToAsk: ["What does a plant need?"],
+    homework: ["Review the process"],
+    sourceCoverage: { supported: true, message: "", chunkIds: ["chunk-1"] },
+  };
+  try {
+    await generateLessonPlan({
+      topic: "Photosynthesis",
+      className: "Grade 8",
+      periodMinutes: 40,
+      chunks: [{ id: "chunk-1", resourceId: "resource-1", resourceName: "Science", heading: "Photosynthesis", text: "Plants convert light into chemical energy. ".repeat(30) }],
+      fetcher: async (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        if (requests.length === 1) return new Response(JSON.stringify({ error: { message: "request too large" } }), { status: 413 });
+        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(plan) }, finish_reason: "stop" }] }), { status: 200 });
+      },
+    });
+  } finally {
+    if (previousKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = previousKey;
+  }
+  assert.equal(requests.length, 2);
+  assert.notEqual(JSON.stringify(requests[0]), JSON.stringify(requests[1]));
+  assert.ok(requests[1].messages[1].content.length < requests[0].messages[1].content.length);
+});
 
 test("Short and Long Answers reject options", () => {
   const group = { groupId: "q", sectionId: "s", type: "short-answer", label: "Short Answer", offered: 1, attempt: 1, marksEach: 2 };

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { deflateRawSync } from "node:zlib";
 import { PDFDocument, rgb } from "pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
-import type { LessonPlanData } from "./lesson-plan";
+import { stripSourceCitations, type LessonPlanData } from "./lesson-plan";
 
 function safeName(value: string) { return value.replace(/[^a-z0-9-_ ]/gi, "").trim() || "lesson-plan"; }
 function xml(value: string) { return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;"); }
@@ -25,7 +25,7 @@ function zip(files: Record<string, string>) {
 }
 
 export function createLessonPlanDocx(plan: LessonPlanData) {
-  const content = [paragraph(plan.title, true), paragraph(`${plan.topic} · ${plan.className} · ${plan.periodMinutes} minutes`, true), paragraph("Objectives", true), ...plan.objectives.map((item) => paragraph(`• ${item}`)), paragraph("Timed sections", true), ...plan.timedSections.map((item) => paragraph(`${item.minutes} min — ${item.title}: ${item.activity}`)), paragraph("Teaching points", true), ...plan.teachingPoints.map((item) => paragraph(`• ${item}`)), paragraph("Examples", true), ...plan.examples.map((item) => paragraph(`• ${item}`)), paragraph("Questions to ask", true), ...plan.questionsToAsk.map((item) => paragraph(`• ${item}`)), paragraph("Homework", true), ...plan.homework.map((item) => paragraph(`• ${item}`)), paragraph("Source coverage", true), paragraph(plan.sourceCoverage.message)];
+  const content = [paragraph(plan.title, true), paragraph(`${plan.topic} · ${plan.className} · ${plan.periodMinutes} minutes`, true), paragraph("Objectives", true), ...plan.objectives.map((item) => paragraph(`• ${stripSourceCitations(item)}`)), paragraph("Timed sections", true), ...plan.timedSections.map((item) => paragraph(`${item.minutes} min — ${item.title}: ${stripSourceCitations(item.activity)}`)), paragraph("Teaching points", true), ...plan.teachingPoints.map((item) => paragraph(`• ${stripSourceCitations(item)}`)), paragraph("Examples", true), ...plan.examples.map((item) => paragraph(`• ${stripSourceCitations(item)}`)), paragraph("Questions to ask", true), ...plan.questionsToAsk.map((item) => paragraph(`• ${stripSourceCitations(item)}`)), paragraph("Homework", true), ...plan.homework.map((item) => paragraph(`• ${stripSourceCitations(item)}`)), paragraph("Source coverage", true), paragraph(plan.sourceCoverage.message)];
   const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${content.join("")}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>`;
   const files = {
     "[Content_Types].xml": "<?xml version=\"1.0\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/></Types>",
@@ -42,7 +42,7 @@ export async function createLessonPlanPdf(plan: LessonPlanData) {
   const page = pdf.addPage([595.28, 841.89]); let y = 787;
   const draw = (text: string, font = regular, size = 11) => { page.drawText(text, { x: 54, y, size, font, color: rgb(0, 0, 0) }); y -= size * 1.5; };
   draw(plan.title, bold, 16); draw(`${plan.topic} · ${plan.className} · ${plan.periodMinutes} minutes`, bold, 13);
-  const sections: [string, string[]][] = [["Objectives", plan.objectives], ["Timed sections", plan.timedSections.map((item) => `${item.minutes} min — ${item.title}: ${item.activity}`)], ["Teaching points", plan.teachingPoints], ["Examples", plan.examples], ["Questions to ask", plan.questionsToAsk], ["Homework", plan.homework]];
+  const sections: [string, string[]][] = [["Objectives", plan.objectives.map(stripSourceCitations)], ["Timed sections", plan.timedSections.map((item) => `${item.minutes} min — ${item.title}: ${stripSourceCitations(item.activity)}`)], ["Teaching points", plan.teachingPoints.map(stripSourceCitations)], ["Examples", plan.examples.map(stripSourceCitations)], ["Questions to ask", plan.questionsToAsk.map(stripSourceCitations)], ["Homework", plan.homework.map(stripSourceCitations)]];
   for (const [heading, items] of sections) { draw(heading, bold, 12); items.forEach((item) => draw(`• ${item}`)); }
   draw("Source coverage", bold, 12); draw(plan.sourceCoverage.message);
   const pages = pdf.getPages(); pages.forEach((item, index) => item.drawText(`Page ${index + 1} of ${pages.length}`, { x: 470, y: 24, size: 9, font: regular }));

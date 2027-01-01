@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { PrepareClient } from "./PrepareClient";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 export default async function PreparePage({ searchParams }: { searchParams: Promise<{ plan?: string }> }) {
   const session = await auth();

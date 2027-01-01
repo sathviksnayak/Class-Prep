@@ -9,6 +9,7 @@ import { TemplateHub } from "./TemplateHub";
 import type { Generated } from "./GenerationWorkspace";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 300;
 
 export default async function GeneratePage({ searchParams }: { searchParams: Promise<{ mode?: string; edit?: string; paper?: string }> }) {
   const session = await auth();

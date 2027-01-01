@@ -19,8 +19,11 @@ import {
   getDocumentSignedUrl,
   renameDocument,
   renameFolder,
-  uploadDocument,
+  createDocumentUpload,
+  finalizeDocumentUpload,
 } from "./actions";
+import { uploadDocumentWithSignedUrl } from "@/lib/supabase-browser";
+
 
 type FolderRow = { id: string; name: string; parentId: string | null; createdAt: Date; updatedAt: Date; _count: { documents: number; childFolders: number } };
 type DocumentRow = { id: string; name: string; type: string; size: number; folderId: string | null; createdAt: Date; updatedAt: Date };
@@ -169,11 +172,12 @@ export function LibraryClient({ initialFolders, initialDocuments, initialFolderI
       const results: string[] = [];
       for (const file of Array.from(files)) {
         setUploadProgress(`Uploading ${file.name}…`);
-        const fd = new FormData();
-        fd.append("file", file);
-        fd.append("folderId", currentFolderId ?? "");
         try {
-          await uploadDocument(fd);
+          const metadata = { name: file.name, size: file.size, type: file.type, folderId: currentFolderId };
+          const signed = await createDocumentUpload(metadata);
+          const { error: uploadError } = await uploadDocumentWithSignedUrl(file, signed);
+          if (uploadError) throw new Error("Failed to upload file to storage");
+          await finalizeDocumentUpload({ ...metadata, path: signed.path });
           results.push(`✓ ${file.name}`);
         } catch (e: unknown) {
           results.push(`✗ ${file.name}: ${e instanceof Error ? e.message : "upload failed"}`);

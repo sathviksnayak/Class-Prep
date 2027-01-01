@@ -12,6 +12,19 @@ const MIME_BY_EXTENSION: Record<string, string> = {
 const MAX_SIZE_BYTES = 20 * 1024 * 1024; // 20 MB
 const MAX_NAME_LENGTH = 255;
 
+type UploadMetadata = { name: string; size: number; type: string; folderId: string | null };
+
+function uploadMetadata(input: UploadMetadata) {
+  const safeName = input.name.trim();
+  if (!input.size || input.size > MAX_SIZE_BYTES) throw new Error(input.size ? "File exceeds the 20 MB limit" : "No file provided");
+  const ext = safeName.split(".").pop()?.toLowerCase() ?? "";
+  const expectedMime = MIME_BY_EXTENSION[ext];
+  if (!expectedMime) throw new Error("Only PDF and DOCX files are supported");
+  if (input.type !== expectedMime) throw new Error("The file type does not match its extension");
+  if (!safeName || safeName.length > MAX_NAME_LENGTH || /[\\/\u0000-\u001f]/.test(safeName)) throw new Error("The file name is invalid or too long");
+  return { safeName, ext, expectedMime };
+}
+
 // ─── Auth helper ──────────────────────────────────────────────────────────────
 
 async function requireUser() {
@@ -135,27 +148,10 @@ export async function getDocuments(folderId: string | null) {
   });
 }
 
-export async function uploadDocument(formData: FormData) {
+export async function createDocumentUpload(input: UploadMetadata) {
   const userId = await requireUser();
-
-  const file = formData.get("file") as File | null;
-  const folderId = (formData.get("folderId") as string | null) || null;
-
-  if (!file || file.size === 0) throw new Error("No file provided");
-  if (file.size > MAX_SIZE_BYTES) throw new Error("File exceeds the 20 MB limit");
-
-  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-  const expectedMime = MIME_BY_EXTENSION[ext];
-  if (!expectedMime) {
-    throw new Error("Only PDF and DOCX files are supported");
-  }
-  if (file.type && file.type !== expectedMime) {
-    throw new Error("The file type does not match its extension");
-  }
-  const safeName = file.name.trim();
-  if (!safeName || safeName.length > MAX_NAME_LENGTH || /[\\/\u0000-\u001f]/.test(safeName)) {
-    throw new Error("The file name is invalid or too long");
-  }
+  const folderId = input.folderId || null;
+  const { safeName, expectedMime } = uploadMetadata(input);
 
   // Verify folder ownership if provided
   if (folderId) {
@@ -170,57 +166,50 @@ export async function uploadDocument(formData: FormData) {
   if (duplicate) throw new Error("A document with this name already exists in this folder");
 
   const storagePath = buildStoragePath(userId, folderId, safeName);
-  const bytes = await file.arrayBuffer();
-  const buffer = Buffer.from(bytes);
-  const hasValidSignature = ext === "pdf"
-    ? buffer.subarray(0, 5).toString("ascii") === "%PDF-"
-    : buffer[0] === 0x50 && buffer[1] === 0x4b;
-  if (!hasValidSignature) {
-    throw new Error(`The selected file is not a valid ${ext.toUpperCase()} document`);
-  }
-
   await assertPrivateStorageBucket();
+  const { data, error } = await supabaseAdmin.storage.from(STORAGE_BUCKET).createSignedUploadUrl(storagePath);
+  if (error || !data) throw new Error("Failed to prepare document upload");
+  return { path: data.path, token: data.token, signedUrl: data.signedUrl, contentType: expectedMime, bucket: STORAGE_BUCKET };
+}
 
-  const { error: uploadError } = await supabaseAdmin.storage
-    .from(STORAGE_BUCKET)
-    .upload(storagePath, buffer, {
-      contentType: expectedMime,
-      upsert: false,
-    });
-
-  if (uploadError) {
-    console.error("[uploadDocument] Storage upload error:", uploadError.message);
-    throw new Error("Failed to upload file to storage");
+export async function finalizeDocumentUpload(input: UploadMetadata & { path: string }) {
+  const userId = await requireUser();
+  const folderId = input.folderId || null;
+  const { safeName, ext } = uploadMetadata(input);
+  const pathPrefix = `${userId}/${folderId ?? "root"}/`;
+  if (!input.path.startsWith(pathPrefix)) throw new Error("NOT_FOUND");
+  if (folderId) {
+    const folder = await prisma.folder.findUnique({ where: { id: folderId } });
+    if (!folder || folder.userId !== userId) throw new Error("FOLDER_NOT_FOUND");
   }
 
-  let document;
-  try {
-    document = await prisma.document.create({
-      data: {
-        name: safeName,
-        type: ext,
-        size: file.size,
-        storagePath,
-        folderId: folderId ?? null,
-        userId,
-      },
-    });
-  } catch (dbError) {
-    // Rollback storage upload if DB insert fails
+  const storagePath = input.path;
+  const removeUpload = async () => {
     await supabaseAdmin.storage.from(STORAGE_BUCKET).remove([storagePath]);
-    console.error("[uploadDocument] DB error after storage upload:", dbError);
-    throw new Error("Failed to save document record");
-  }
-
-  revalidatePath("/library");
-  return {
-    id: document.id,
-    name: document.name,
-    type: document.type,
-    size: document.size,
-    folderId: document.folderId,
-    createdAt: document.createdAt,
   };
+  try {
+    const { data, error } = await supabaseAdmin.storage.from(STORAGE_BUCKET).download(storagePath);
+    if (error || !data) throw new Error("The uploaded file could not be verified");
+    const buffer = Buffer.from(await data.arrayBuffer());
+    if (buffer.length !== input.size || buffer.length > MAX_SIZE_BYTES) throw new Error("The uploaded file size could not be verified");
+    const hasValidSignature = ext === "pdf"
+      ? buffer.subarray(0, 5).toString("ascii") === "%PDF-"
+      : buffer[0] === 0x50 && buffer[1] === 0x4b;
+    if (!hasValidSignature) throw new Error(`The selected file is not a valid ${ext.toUpperCase()} document`);
+    const duplicate = await prisma.document.findFirst({
+      where: { userId, folderId, name: { equals: safeName, mode: "insensitive" } },
+      select: { id: true },
+    });
+    if (duplicate) throw new Error("A document with this name already exists in this folder");
+    const document = await prisma.document.create({
+      data: { name: safeName, type: ext, size: buffer.length, storagePath, folderId, userId },
+    });
+    revalidatePath("/library");
+    return { id: document.id, name: document.name, type: document.type, size: document.size, folderId: document.folderId, createdAt: document.createdAt };
+  } catch (error) {
+    await removeUpload().catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function getDocumentSignedUrl(documentId: string) {
